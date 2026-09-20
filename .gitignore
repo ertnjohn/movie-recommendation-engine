@@ -1,5 +1,11 @@
 a.out
 *.o
 *.exe
+program
+test_program
+build/
+
 .vscode/
+
 ratings.csv
+data/

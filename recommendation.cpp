@@ -1,419 +1,235 @@
 #include "graph.h"
-#include <unordered_map>
-#include <array>
-#include <vector>
+
 #include <algorithm>
-#include <iostream>
-#include <random> 
-#include <chrono>    
+#include <cmath>
+#include <limits>
+#include <random>
+#include <unordered_set>
 
-// kullanicinin izledigi filmler
-std::vector<int> watchedMovies(const BipartiteGraph & graph, int userID){
-    const auto & adjacencyList = graph.getAdjacencyList();
+namespace {
 
-    std::vector<int> watchedMovies;
-    
-    for (const auto& item : adjacencyList.at(userID)) {
-        watchedMovies.push_back(item.first);
-    }
+const std::size_t kMinCommonMovies = 3;
+const double kSignificance = 20.0;
+const std::size_t kNeighbors = 30;
+const std::size_t kMinSupport = 2;
 
-    return watchedMovies;
+struct Candidate {
+    int id;
+    double score;
+    double tie;
+};
+
+std::vector<int> topN(std::vector<Candidate> candidates, std::size_t n) {
+    auto better = [](const Candidate& a, const Candidate& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.tie != b.tie) return a.tie > b.tie;
+        return a.id < b.id;
+    };
+    std::size_t count = std::min(n, candidates.size());
+    std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(), better);
+
+    std::vector<int> ids;
+    for (std::size_t i = 0; i < count; ++i) ids.push_back(candidates[i].id);
+    return ids;
 }
 
-// girilen 2 kullanicinin izledigi ortak filmler
-std::vector<int> communMovies(const BipartiteGraph & graph, int id1, int id2){
-    std::vector<int> WLid1 = watchedMovies(graph,id1);
-    std::vector<int> WLid2 = watchedMovies(graph,id2);
-
-    std::vector<int> commun;
-
-    for( auto& movie : WLid1){
-        if(is_inlist(WLid2,movie)) commun.push_back(movie);
-    }
-
-    return commun;
+double popularity(const BipartiteGraph& graph, int movieID) {
+    return static_cast<double>(graph.usersOf(movieID).size());
 }
 
-// kullanicinin izlemedigi filmler
-std::vector<int> notWatchedMovies(const BipartiteGraph& graph, std::vector<int> movies, int userID) {
-    std::vector<int> watched = watchedMovies(graph, userID);
-
-    for (const auto& movie : watched) {
-        movies.erase(std::remove(movies.begin(), movies.end(), movie), movies.end());        
+std::vector<int> notWatchedMovies(const BipartiteGraph& graph, int userID) {
+    const RatingMap& watched = graph.moviesOf(userID);
+    std::vector<int> result;
+    for (const auto& item : graph.movies()) {
+        if (!watched.count(item.first)) result.push_back(item.first);
     }
-
-    return movies;
+    return result;
 }
 
-// kenar listesinde aranan film var mi
-bool contains(const EdgeList& vec, int wanted){
-    for(auto& item : vec){
-        if(item.first == wanted) return true;
-    }
-    return false;
 }
 
-// listede aranan sey var mi
-bool is_inlist(const std::vector<int>& list, int wanted){
-    for(auto& item : list){
-        if(item == wanted) return true;
-    }
-    return false;
+double userMean(const RatingMap& ratings) {
+    if (ratings.empty()) return 0.0;
+    double sum = 0.0;
+    for (const auto& item : ratings) sum += item.second;
+    return sum / static_cast<double>(ratings.size());
 }
 
-// en cok ortak film izlenen kullanici
+double userSimilarity(const BipartiteGraph& graph, int user1, int user2) {
+    const RatingMap* small = &graph.moviesOf(user1);
+    const RatingMap* large = &graph.moviesOf(user2);
+    if (small->size() > large->size()) std::swap(small, large);
+
+    double meanSmall = userMean(*small);
+    double meanLarge = userMean(*large);
+
+    double numerator = 0.0, denomSmall = 0.0, denomLarge = 0.0;
+    std::size_t common = 0;
+    for (const auto& item : *small) {
+        auto other = large->find(item.first);
+        if (other == large->end()) continue;
+        double a = item.second - meanSmall;
+        double b = other->second - meanLarge;
+        numerator += a * b;
+        denomSmall += a * a;
+        denomLarge += b * b;
+        common++;
+    }
+
+    if (common < kMinCommonMovies || denomSmall == 0.0 || denomLarge == 0.0) return 0.0;
+
+    double pearson = numerator / std::sqrt(denomSmall * denomLarge);
+    double shrink = std::min(static_cast<double>(common), kSignificance) / kSignificance;
+    return pearson * shrink;
+}
+
+std::vector<std::pair<int, double>> findSimilarUsers(const BipartiteGraph& graph, int userID, std::size_t k) {
+    std::unordered_set<int> candidates;
+    for (const auto& item : graph.moviesOf(userID)) {
+        for (const auto& rater : graph.usersOf(item.first)) {
+            if (rater.first != userID) candidates.insert(rater.first);
+        }
+    }
+
+    std::vector<std::pair<int, double>> similar;
+    for (int other : candidates) {
+        double sim = userSimilarity(graph, userID, other);
+        if (sim > 0.0) similar.emplace_back(other, sim);
+    }
+
+    std::sort(similar.begin(), similar.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    if (similar.size() > k) similar.resize(k);
+    return similar;
+}
+
 int findMostSimilarUser(const BipartiteGraph& graph, int userID) {
-    const auto& adjacencyList = graph.getAdjacencyList();
-    
-    int mostSimilarUser = -1;
-    int maxCommonMovies = 0;
-
-    for (const auto& item : adjacencyList) {
-        int otherUserID = item.first;
-
-        if (otherUserID == userID) continue;
-
-        std::vector<int> commonMovies = communMovies(graph, userID, otherUserID);
-
-        if (commonMovies.size() > maxCommonMovies) {
-            maxCommonMovies = commonMovies.size();
-            mostSimilarUser = otherUserID;
-        }
-    }
-
-    return mostSimilarUser;
+    auto similar = findSimilarUsers(graph, userID, 1);
+    return similar.empty() ? -1 : similar[0].first;
 }
 
-// filmlerin dereceleri
-std::unordered_map<int, int> findMovieDegree(const BipartiteGraph& graph, const std::vector<int>& movies) {
-    std::unordered_map<int, int> movieDegrees;
-
-    const auto& adjacencyList = graph.getAdjacencyList();
-
-    for(const auto& item : adjacencyList){
-        auto& edgeList = item.second;
-        for( const auto& edge : edgeList){
-            movieDegrees[edge.first]++;
-        }
-    }
-    return movieDegrees;
+std::vector<int> recommendRandom(const BipartiteGraph& graph, int userID, std::size_t n) {
+    std::vector<int> notWatched = notWatchedMovies(graph, userID);
+    std::mt19937 generator(std::random_device{}());
+    std::shuffle(notWatched.begin(), notWatched.end(), generator);
+    if (notWatched.size() > n) notWatched.resize(n);
+    return notWatched;
 }
 
-// mutlak deger
-double Abs(double a, double b){
-    if((a - b) > 0) return a - b;
-    else return b - a;
+std::vector<int> recommendByDegree(const BipartiteGraph& graph, int userID, std::size_t n) {
+    std::vector<Candidate> candidates;
+    for (int movie : notWatchedMovies(graph, userID)) {
+        candidates.push_back({movie, popularity(graph, movie), 0.0});
+    }
+    return topN(candidates, n);
 }
 
-// kullanicinin filme verdigi puan
-double givenRate(const BipartiteGraph& graph, int movieID, int userID){
-    const auto& adjacencyList = graph.getAdjacencyList();
+std::vector<int> recommendMostSimilar(const BipartiteGraph& graph, int userID, std::size_t n) {
+    const RatingMap& watched = graph.moviesOf(userID);
+    std::vector<int> result;
+    std::unordered_set<int> chosen;
 
-    for(const auto& item : adjacencyList.at(userID)){
-        if(item.first == movieID) return item.second;
+    for (const auto& neighbor : findSimilarUsers(graph, userID, kNeighbors)) {
+        const RatingMap& theirMovies = graph.moviesOf(neighbor.first);
+        double theirMean = userMean(theirMovies);
+
+        std::vector<Candidate> candidates;
+        for (const auto& item : theirMovies) {
+            if (watched.count(item.first) || chosen.count(item.first)) continue;
+            if (item.second < theirMean) continue;
+            candidates.push_back({item.first, item.second, popularity(graph, item.first)});
+        }
+        for (int movie : topN(candidates, n - result.size())) {
+            result.push_back(movie);
+            chosen.insert(movie);
+        }
+        if (result.size() >= n) break;
     }
+    return result;
 }
 
-double findSimilarityUsers(const BipartiteGraph& graph, int User1, int User2){
-    std::vector<int> commun = communMovies(graph,User1,User2);
+std::vector<int> MyRecommend(const BipartiteGraph& graph, int userID, std::size_t n) {
+    const RatingMap& watched = graph.moviesOf(userID);
+    double myMean = userMean(watched);
 
-    if(commun.empty()) return 100.00;
+    struct Accumulator {
+        double weighted = 0.0;
+        double weights = 0.0;
+        std::size_t support = 0;
+    };
+    std::unordered_map<int, Accumulator> scores;
 
-    int count = 0;
-    double weight = 0;
-
-    for(const auto& movie : commun){
-        double gr1 = givenRate(graph,movie,User1);
-        double gr2 = givenRate(graph,movie,User2);
-        weight += Abs(gr1,gr2);
-        count++;
+    for (const auto& neighbor : findSimilarUsers(graph, userID, kNeighbors)) {
+        const RatingMap& theirMovies = graph.moviesOf(neighbor.first);
+        double theirMean = userMean(theirMovies);
+        for (const auto& item : theirMovies) {
+            if (watched.count(item.first)) continue;
+            Accumulator& acc = scores[item.first];
+            acc.weighted += neighbor.second * (item.second - theirMean);
+            acc.weights += neighbor.second;
+            acc.support++;
+        }
     }
 
-    return weight / (count * count);
+    std::vector<Candidate> candidates;
+    for (const auto& item : scores) {
+        const Accumulator& acc = item.second;
+        if (acc.support < kMinSupport) continue;
+        double predicted = myMean + acc.weighted / acc.weights;
+        candidates.push_back({item.first, predicted, static_cast<double>(acc.support)});
+    }
+    return topN(candidates, n);
 }
 
-// agirlikli uzaklik bulma
-std::unordered_map<int, double> dijkstra(const BipartiteGraph& graph, int userID) {
-    const auto& adjacencyList = graph.getAdjacencyList();
-
-    std::unordered_map<int, double> distances;
-
-    for (const auto& node : adjacencyList) {
-        distances[node.first] = std::numeric_limits<double>::infinity();
-    }
-
-    distances[userID] = 0.0;
-
-    std::vector<int> unvisitedNodes;
-    for (const auto& node : adjacencyList) {
-        unvisitedNodes.push_back(node.first);
-    }
-    int i = 0;
-
-    while (!unvisitedNodes.empty()) {
-
-        int currentNode = -1;
-        double currentDistance = std::numeric_limits<double>::infinity();
-        for (int node : unvisitedNodes) {
-            if (distances[node] < currentDistance) {
-                currentDistance = distances[node];
-                currentNode = node;
-            }
-        }
-        std::cout<< i;
-        i++;
-
-        if (currentNode == -1) {
-            break;
-        }
-
-        unvisitedNodes.erase(std::remove(unvisitedNodes.begin(), unvisitedNodes.end(), currentNode), unvisitedNodes.end());
-
-        for (const auto& neighbor : adjacencyList.at(currentNode)) {
-            int neighborNode = neighbor.first;
-            double rating = neighbor.second;
-
-            double edgeWeight = 1.0 / rating;
-
-            double newDistance = distances[currentNode] + edgeWeight;
-
-            if (newDistance < distances[neighborNode]) {
-                distances[neighborNode] = newDistance;
-            }
+std::vector<int> recommendKnnRank(const BipartiteGraph& graph, int userID, std::size_t n) {
+    const RatingMap& watched = graph.moviesOf(userID);
+    std::unordered_map<int, double> scores;
+    for (const auto& neighbor : findSimilarUsers(graph, userID, kNeighbors)) {
+        const RatingMap& theirMovies = graph.moviesOf(neighbor.first);
+        double theirMean = userMean(theirMovies);
+        for (const auto& item : theirMovies) {
+            if (!watched.count(item.first) && item.second > theirMean) scores[item.first] += neighbor.second;
         }
     }
-
-    return distances;
+    std::vector<Candidate> candidates;
+    for (const auto& item : scores) candidates.push_back({item.first, item.second, popularity(graph, item.first)});
+    return topN(candidates, n);
 }
 
-std::array<int, 3> recommendRandom(const BipartiteGraph& graph, const std::vector<int>& movies, int userID) {
-    std::vector<int> notWatched = notWatchedMovies(graph, movies, userID);
-    std::array<int, 3> arr = {-1, -1, -1};
+std::vector<int> recommendRP3beta(const BipartiteGraph& graph, int userID, std::size_t n) {
+    const double beta = 0.5;
+    auto sumOf = [](const RatingMap& ratings) {
+        double sum = 0.0;
+        for (const auto& item : ratings) sum += item.second;
+        return sum;
+    };
 
-    if (notWatched.size() < 3) {
-        std::cerr << "Not enough movies to recommend." << std::endl;
-        return arr;
-    }
-
-    std::mt19937 g(static_cast<unsigned int>(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::shuffle(notWatched.begin(), notWatched.end(), g);
-
-    arr[0] = notWatched[0];
-    arr[1] = notWatched[1];
-    arr[2] = notWatched[2];
-
-    return arr;
-}
-
-// 2. recommend function
-std::array<int, 3> recommendByDegree(const BipartiteGraph& graph, const std::vector<int>& movies, int userID) {
-    std::vector<int> notWatched = notWatchedMovies(graph, movies, userID);
-    std::unordered_map<int, int> movieDegrees = findMovieDegree(graph, movies);
-    std::array<int, 3> recommendedMovies = { -1, -1, -1 };
-    
-    for (int i = 0; i < 3; ++i) {
-        int maxDegree = -1;
-        int maxDegreeID = -1;
-
-        for (const auto& movie : notWatched) {
-            if (movieDegrees[movie] > maxDegree) {
-                maxDegree = movieDegrees[movie];
-                maxDegreeID = movie;
-            }
-        }
-
-        recommendedMovies[i] = maxDegreeID;
-
-        notWatched.erase(std::remove(notWatched.begin(), notWatched.end(), maxDegreeID), notWatched.end());
-        movieDegrees.erase(maxDegreeID);
-    }
-    return recommendedMovies;
-}
-
-// 3. recommend function
-std::array<int, 3> recommendMostSimilar(
-    const BipartiteGraph& graph, 
-    const std::vector<int>& movies, 
-    int userID) {
-    
-    int mostSimilarUser = findMostSimilarUser(graph, userID);
-
-    const auto& adjacencyList = graph.getAdjacencyList();
-
-    const auto& watched = watchedMovies(graph,userID);
-
-    const auto& similarUserEdgeList = adjacencyList.at(mostSimilarUser);
-
-    EdgeList similarUserNotWatched;
-
-    for(auto& item : similarUserEdgeList){
-        if(is_inlist(watched,item.first)) continue;
-        similarUserNotWatched.push_back(item);
-    }
-
-    std::array<int, 3> recommendations = {-1 , -1 , -1};
-    
-    int i = 0;
-    while(i < 3){
-        double maxRated = -1.0;
-        int maxRatedUser = 0;
-        for(auto& edge : similarUserNotWatched){
-            double commonRate = edge.second;
-            if(commonRate > maxRated){
-                maxRated = commonRate;
-                maxRatedUser = edge.first;       
-            }
-        }
-        for(auto& temp : similarUserNotWatched){
-            if(temp.first == maxRatedUser){
-                similarUserNotWatched.erase(std::remove(
-                similarUserNotWatched.begin(),
-                similarUserNotWatched.end(), temp),
-                similarUserNotWatched.end());
-                break;
-            }
-        }
-        recommendations[i] = maxRatedUser;
-        i++;
-    }
-
-    return recommendations;
-}
-
-// 4. recommend function
-std::array<int, 3> recommendClosestMovies(const BipartiteGraph& graph, const std::vector<int>& movies, int userID) {
-    const auto& notWatched = notWatchedMovies(graph,movies,userID);
-    const auto& distances = dijkstra(graph,userID);
-    EdgeList movieDistances;
-
-    for (const auto& movie : notWatched) {
-        if (distances.find(movie) != distances.end()) {
-            movieDistances.emplace_back(movie, distances.at(movie));
+    const RatingMap& watched = graph.moviesOf(userID);
+    double mySum = sumOf(watched);
+    std::unordered_map<int, double> userWeight;
+    for (const auto& item : watched) {
+        const RatingMap& raters = graph.usersOf(item.first);
+        double movieSum = sumOf(raters);
+        for (const auto& rater : raters) {
+            if (rater.first != userID) userWeight[rater.first] += (item.second / mySum) * (rater.second / movieSum);
         }
     }
 
-     std::array<int, 3> recommendations = { -1, -1, -1 };
-
-    for (size_t i = 0; i < 3; ++i) {
-        double minDistance = 100;
-        int minIndex = -1;
-
-        for (int j = 0; j < movieDistances.size(); ++j) {
-            if (movieDistances[j].second < minDistance) {
-                minDistance = movieDistances[j].second;
-                minIndex = j;
-            }
-        }
-
-        if (minIndex != -1) {
-            recommendations[i] = movieDistances[minIndex].first;
-            movieDistances.erase(movieDistances.begin() + minIndex); // Seçilen filmi çıkar
+    std::unordered_map<int, double> scores;
+    for (const auto& user : userWeight) {
+        const RatingMap& theirMovies = graph.moviesOf(user.first);
+        double theirSum = sumOf(theirMovies);
+        for (const auto& item : theirMovies) {
+            if (!watched.count(item.first)) scores[item.first] += user.second * item.second / theirSum;
         }
     }
 
-    return recommendations;
-}
-
-// 5. recommend function
-std::array<int, 3> MyRecommend(const BipartiteGraph& graph, int user) {
-    const auto& adjacencyList = graph.getAdjacencyList();
-
-    double minDistance = 5;
-    int minDistanceID = -1;
-
-    bool control = false;
-    int i = 0;
-    int m1 = 0;
-    int m2 = 0;
-    while (i < 2) {
-        for (const auto& ID : adjacencyList) {
-            int id = ID.first;
-            if (control && (id == m1)) continue;
-            if (id == user) continue;
-            double current = findSimilarityUsers(graph, user, id);
-            if (current < minDistance) {
-                minDistance = current;
-                minDistanceID = id;
-            }
-        }
-        if (control == false) {
-            m1 = minDistanceID;
-            minDistance = 5;
-            minDistanceID = -1;
-            control = true;
-            i++;
-            continue;
-        }
-        m2 = minDistanceID;
-        i++;
+    std::vector<Candidate> candidates;
+    for (const auto& item : scores) {
+        double degree = popularity(graph, item.first);
+        candidates.push_back({item.first, item.second / std::pow(degree, beta), degree});
     }
-
-    std::vector<int> communM1M2 = communMovies(graph, m1, m2);
-
-    std::vector<int> userWatched = watchedMovies(graph, user);
-    for (const auto& movie : userWatched) {
-        communM1M2.erase(std::remove(communM1M2.begin(), communM1M2.end(), movie), communM1M2.end());
-    }
-
-    std::vector<std::pair<int, double>> highRatedMovies;
-    for (const auto& mov : communM1M2) {
-        double ratingM1 = givenRate(graph, mov, m1);
-        double ratingM2 = givenRate(graph, mov, m2);
-        if ((ratingM1 + ratingM2) > 8) {
-            highRatedMovies.emplace_back(mov, ratingM1 + ratingM2);
-        }
-    }
-
-    std::array<int, 3> recommendations = {-1, -1, -1};
-
-    for (int k = 0; k < 3; ++k) {
-        double maxRating = -1;
-        int maxID = -1;
-        int maxIndex = -1;
-
-        for (size_t i = 0; i < highRatedMovies.size(); ++i) {
-            if (highRatedMovies[i].second > maxRating) {
-                maxRating = highRatedMovies[i].second;
-                maxID = highRatedMovies[i].first;
-                maxIndex = i;
-            }
-        }
-
-        if (maxID != -1) {
-            recommendations[k] = maxID;
-
-            if (maxIndex != -1) {
-                highRatedMovies.erase(highRatedMovies.begin() + maxIndex);
-            }
-        }
-    }
-
-    if (highRatedMovies.size() < 3) {
-        std::vector<int> allMovies;
-        std::vector<int> moviesM1 = watchedMovies(graph, m1);
-        std::vector<int> moviesM2 = watchedMovies(graph, m2);
-
-        allMovies.insert(allMovies.end(), moviesM1.begin(), moviesM1.end());
-        allMovies.insert(allMovies.end(), moviesM2.begin(), moviesM2.end());
-
-        for (const auto& movie : userWatched) {
-            allMovies.erase(std::remove(allMovies.begin(), allMovies.end(), movie), allMovies.end());
-        }
-
-        std::vector<int> additionalRecommendations;
-        for (const auto& movie : allMovies) {
-            double ratingM1 = givenRate(graph, movie, m1);
-            double ratingM2 = givenRate(graph, movie, m2);
-            if (ratingM1 > 4 || ratingM2 > 4) {
-                additionalRecommendations.push_back(movie);
-            }
-        }
-
-        size_t index = highRatedMovies.size();
-        for (size_t i = 0; i < additionalRecommendations.size() && index < 3; ++i, ++index) {
-            recommendations[index] = additionalRecommendations[i];
-        }
-    }
-
-    return recommendations;
+    return topN(candidates, n);
 }
