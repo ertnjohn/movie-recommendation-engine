@@ -61,16 +61,32 @@ LoadResult loadRatings(const std::string& fileName, BipartiteGraph& graph);
 LoadResult loadRatingRows(const std::string& fileName, std::vector<RatingRow>& rows,
                           const std::function<bool(int)>& keepUser = nullptr);
 
-double userMean(const RatingMap& ratings);
-double userSimilarity(const BipartiteGraph& graph, int user1, int user2);
-std::vector<std::pair<int, double>> findSimilarUsers(const BipartiteGraph& graph, int userID, std::size_t k);
-int findMostSimilarUser(const BipartiteGraph& graph, int userID);
+struct Query {
+    RatingMap profile;
+    int selfId = -1;
+};
 
-std::vector<int> recommendRandom(const BipartiteGraph& graph, int userID, std::size_t n);
-std::vector<int> recommendByDegree(const BipartiteGraph& graph, int userID, std::size_t n);
-std::vector<int> recommendMostSimilar(const BipartiteGraph& graph, int userID, std::size_t n);
-std::vector<int> MyRecommend(const BipartiteGraph& graph, int userID, std::size_t n);
-std::vector<int> recommendKnnRank(const BipartiteGraph& graph, int userID, std::size_t n);
-std::vector<int> recommendRP3beta(const BipartiteGraph& graph, int userID, std::size_t n);
+struct ScoredMovie {
+    int movie = 0;
+    double score = 0.0;
+};
+typedef std::vector<ScoredMovie> Ranking;
+
+typedef Ranking (*Recommender)(const BipartiteGraph& graph, const Query& query, std::size_t n);
+
+Query queryForUser(const BipartiteGraph& graph, int userId);
+std::vector<int> movieIds(const Ranking& ranking);
+
+double userMean(const RatingMap& ratings);
+double userSimilarity(const RatingMap& first, const RatingMap& second);
+std::vector<std::pair<int, double>> findSimilarUsers(const BipartiteGraph& graph, const Query& query, std::size_t k);
+int findMostSimilarUser(const BipartiteGraph& graph, const Query& query);
+
+Ranking recommendRandom(const BipartiteGraph& graph, const Query& query, std::size_t n);
+Ranking recommendByDegree(const BipartiteGraph& graph, const Query& query, std::size_t n);
+Ranking recommendMostSimilar(const BipartiteGraph& graph, const Query& query, std::size_t n);
+Ranking MyRecommend(const BipartiteGraph& graph, const Query& query, std::size_t n);
+Ranking recommendKnnRank(const BipartiteGraph& graph, const Query& query, std::size_t n);
+Ranking recommendRP3beta(const BipartiteGraph& graph, const Query& query, std::size_t n);
 
 #endif

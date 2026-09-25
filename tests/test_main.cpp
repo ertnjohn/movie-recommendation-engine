@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -122,35 +123,59 @@ void testLoadRatingRows(const BipartiteGraph& graph) {
 }
 
 void testSimilarity(const BipartiteGraph& graph) {
-    double s = userSimilarity(graph, 1, 2);
+    double s = userSimilarity(graph.moviesOf(1), graph.moviesOf(2));
     CHECK(s >= -1.0 && s <= 1.0);
-    CHECK(std::fabs(s - userSimilarity(graph, 2, 1)) < 1e-12);
+    CHECK(std::fabs(s - userSimilarity(graph.moviesOf(2), graph.moviesOf(1))) < 1e-12);
 
-    auto similar = findSimilarUsers(graph, 1, 10);
+    Query query = queryForUser(graph, 1);
+    auto similar = findSimilarUsers(graph, query, 10);
     CHECK(!similar.empty());
     for (std::size_t i = 0; i < similar.size(); ++i) {
         CHECK(similar[i].first != 1);
         CHECK(similar[i].second > 0.0);
         if (i > 0) CHECK(similar[i - 1].second >= similar[i].second);
     }
-    CHECK(findMostSimilarUser(graph, 1) == similar[0].first);
+    CHECK(findMostSimilarUser(graph, query) == similar[0].first);
+}
+
+const Recommender kMethods[] = {recommendRandom, recommendByDegree, recommendMostSimilar,
+                                MyRecommend,     recommendKnnRank,  recommendRP3beta};
+
+bool sortedByScore(const Ranking& ranking) {
+    for (std::size_t i = 1; i < ranking.size(); ++i) {
+        if (ranking[i - 1].score < ranking[i].score) return false;
+    }
+    return true;
+}
+
+bool distinctKnownMovies(const BipartiteGraph& graph, const Ranking& ranking) {
+    std::set<int> unique;
+    for (const ScoredMovie& item : ranking) {
+        if (!graph.hasMovie(item.movie) || !unique.insert(item.movie).second) return false;
+    }
+    return true;
+}
+
+Query smallProfile(const BipartiteGraph& graph, int user, std::size_t size, int selfId) {
+    std::vector<int> movies;
+    for (const auto& item : graph.moviesOf(user)) movies.push_back(item.first);
+    std::sort(movies.begin(), movies.end());
+    movies.resize(std::min(size, movies.size()));
+    Query query;
+    for (int movie : movies) query.profile[movie] = graph.moviesOf(user).at(movie);
+    query.selfId = selfId;
+    return query;
 }
 
 void testRecommenders(const BipartiteGraph& graph) {
-    typedef std::vector<int> (*Method)(const BipartiteGraph&, int, std::size_t);
-    const Method methods[] = {recommendRandom, recommendByDegree, recommendMostSimilar,
-                              MyRecommend, recommendKnnRank, recommendRP3beta};
-
     for (int user : {1, 2, 50, 300, 626}) {
-        for (Method method : methods) {
-            std::vector<int> recs = method(graph, user, 5);
+        Query query = queryForUser(graph, user);
+        for (Recommender method : kMethods) {
+            Ranking recs = method(graph, query, 5);
             CHECK(recs.size() == 5);
-            std::set<int> unique(recs.begin(), recs.end());
-            CHECK(unique.size() == recs.size());
-            for (int movie : recs) {
-                CHECK(graph.hasMovie(movie));
-                CHECK(!graph.moviesOf(user).count(movie));
-            }
+            CHECK(distinctKnownMovies(graph, recs));
+            CHECK(sortedByScore(recs));
+            for (const ScoredMovie& item : recs) CHECK(!graph.moviesOf(user).count(item.movie));
         }
     }
 
@@ -159,7 +184,60 @@ void testRecommenders(const BipartiteGraph& graph) {
     for (const auto& item : graph.movies()) {
         if (!graph.moviesOf(user).count(item.first)) best = std::max(best, item.second.size());
     }
-    CHECK(graph.usersOf(recommendByDegree(graph, user, 1).at(0)).size() == best);
+    CHECK(graph.usersOf(recommendByDegree(graph, queryForUser(graph, user), 1).at(0).movie).size() == best);
+
+    std::vector<int> ids = movieIds(recommendByDegree(graph, queryForUser(graph, user), 3));
+    CHECK(ids.size() == 3);
+}
+
+void testSelfIsIgnored(const BipartiteGraph& graph) {
+    Query withoutSelf;
+    withoutSelf.profile = graph.moviesOf(1);
+    CHECK(findMostSimilarUser(graph, withoutSelf) == 1);
+
+    Query withSelf = withoutSelf;
+    withSelf.selfId = 1;
+    CHECK(findMostSimilarUser(graph, withSelf) != 1);
+}
+
+void testProfileQueries(const BipartiteGraph& graph) {
+    Query visitor = smallProfile(graph, 1, 8, -1);
+    Query hidden = smallProfile(graph, 1, 8, 1);
+    CHECK(visitor.profile.size() == 8);
+
+    for (Recommender method : kMethods) {
+        Ranking forVisitor = method(graph, visitor, 10);
+        CHECK(!forVisitor.empty());
+        CHECK(forVisitor.size() <= 10);
+        CHECK(distinctKnownMovies(graph, forVisitor));
+        CHECK(sortedByScore(forVisitor));
+        bool skipsProfile = true;
+        for (const ScoredMovie& item : forVisitor) {
+            if (visitor.profile.count(item.movie)) skipsProfile = false;
+        }
+        CHECK(skipsProfile);
+
+        Ranking forHidden = method(graph, hidden, 10);
+        CHECK(!forHidden.empty());
+        bool skipsAllOwn = true;
+        for (const ScoredMovie& item : forHidden) {
+            if (graph.moviesOf(1).count(item.movie)) skipsAllOwn = false;
+        }
+        CHECK(skipsAllOwn);
+    }
+
+    Query unknown = smallProfile(graph, 2, 5, -1);
+    unknown.profile[999999999] = 5.0;
+    for (Recommender method : kMethods) {
+        Ranking recs = method(graph, unknown, 5);
+        CHECK(distinctKnownMovies(graph, recs));
+        CHECK(!recs.empty());
+    }
+
+    Query empty;
+    CHECK(recommendByDegree(graph, empty, 3).size() == 3);
+    CHECK(recommendKnnRank(graph, empty, 3).empty());
+    CHECK(recommendRP3beta(graph, empty, 3).empty());
 }
 
 }
@@ -174,6 +252,8 @@ int main() {
     testLoadRatingRows(graph);
     testSimilarity(graph);
     testRecommenders(graph);
+    testSelfIsIgnored(graph);
+    testProfileQueries(graph);
 
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     return failures == 0 ? 0 : 1;

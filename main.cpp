@@ -40,7 +40,8 @@ bool readUser(const BipartiteGraph& graph, int& userID) {
     return false;
 }
 
-void printRecommendations(const std::vector<int>& movies, const MovieCatalog& catalog) {
+void printRecommendations(const Ranking& ranking, const MovieCatalog& catalog) {
+    std::vector<int> movies = movieIds(ranking);
     if (movies.empty()) {
         std::cout << "\nNo recommendation could be made with this method for this user.\n";
         return;
@@ -106,14 +107,15 @@ int main(int argc, char* argv[]) {
             break;
         }
 
-        std::vector<int> recommendations;
+        Query query = queryForUser(graph, userID);
+        Ranking recommendations;
         switch (method) {
-            case 1: recommendations = recommendRandom(graph, userID, kRecommendCount); break;
-            case 2: recommendations = recommendByDegree(graph, userID, kRecommendCount); break;
-            case 3: recommendations = recommendMostSimilar(graph, userID, kRecommendCount); break;
-            case 4: recommendations = MyRecommend(graph, userID, kRecommendCount); break;
-            case 5: recommendations = recommendKnnRank(graph, userID, kRecommendCount); break;
-            case 6: recommendations = recommendRP3beta(graph, userID, kRecommendCount); break;
+            case 1: recommendations = recommendRandom(graph, query, kRecommendCount); break;
+            case 2: recommendations = recommendByDegree(graph, query, kRecommendCount); break;
+            case 3: recommendations = recommendMostSimilar(graph, query, kRecommendCount); break;
+            case 4: recommendations = MyRecommend(graph, query, kRecommendCount); break;
+            case 5: recommendations = recommendKnnRank(graph, query, kRecommendCount); break;
+            case 6: recommendations = recommendRP3beta(graph, query, kRecommendCount); break;
             case 7:
                 if (!readUser(graph, userID)) return 0;
                 continue;
