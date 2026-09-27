@@ -106,17 +106,38 @@ double userSimilarity(const RatingMap& first, const RatingMap& second) {
 }
 
 std::vector<std::pair<int, double>> findSimilarUsers(const BipartiteGraph& graph, const Query& query, std::size_t k) {
-    std::unordered_set<int> candidates;
+    struct Overlap {
+        double dot = 0.0;
+        double mine = 0.0;
+        double theirs = 0.0;
+        std::size_t common = 0;
+    };
+    std::vector<Overlap> overlap(static_cast<std::size_t>(graph.maxUserId()) + 1);
+    std::vector<int> touched;
+    double myMean = userMean(query.profile);
+
     for (const auto& item : query.profile) {
         if (!graph.hasMovie(item.first)) continue;
+        double a = item.second - myMean;
         for (const auto& rater : graph.usersOf(item.first)) {
-            if (rater.first != query.selfId) candidates.insert(rater.first);
+            if (rater.first == query.selfId) continue;
+            Overlap& o = overlap[static_cast<std::size_t>(rater.first)];
+            if (o.common == 0) touched.push_back(rater.first);
+            double b = rater.second - graph.userAverage(rater.first);
+            o.dot += a * b;
+            o.mine += a * a;
+            o.theirs += b * b;
+            o.common++;
         }
     }
 
     std::vector<std::pair<int, double>> similar;
-    for (int other : candidates) {
-        double sim = userSimilarity(query.profile, graph.moviesOf(other));
+    for (int other : touched) {
+        const Overlap& o = overlap[static_cast<std::size_t>(other)];
+        if (o.common < kMinCommonMovies || o.mine == 0.0 || o.theirs == 0.0) continue;
+        double pearson = o.dot / std::sqrt(o.mine * o.theirs);
+        double shrink = std::min(static_cast<double>(o.common), kSignificance) / kSignificance;
+        double sim = pearson * shrink;
         if (sim > 0.0) similar.emplace_back(other, sim);
     }
 
@@ -166,7 +187,7 @@ Ranking recommendMostSimilar(const BipartiteGraph& graph, const Query& query, st
 
     for (const auto& neighbor : findSimilarUsers(graph, query, kNeighbors)) {
         const RatingMap& theirMovies = graph.moviesOf(neighbor.first);
-        double theirMean = userMean(theirMovies);
+        double theirMean = graph.userAverage(neighbor.first);
 
         std::vector<Candidate> candidates;
         for (const auto& item : theirMovies) {
@@ -196,7 +217,7 @@ Ranking MyRecommend(const BipartiteGraph& graph, const Query& query, std::size_t
 
     for (const auto& neighbor : findSimilarUsers(graph, query, kNeighbors)) {
         const RatingMap& theirMovies = graph.moviesOf(neighbor.first);
-        double theirMean = userMean(theirMovies);
+        double theirMean = graph.userAverage(neighbor.first);
         for (const auto& item : theirMovies) {
             if (seen(item.first)) continue;
             Accumulator& acc = scores[item.first];
@@ -221,7 +242,7 @@ Ranking recommendKnnRank(const BipartiteGraph& graph, const Query& query, std::s
     std::unordered_map<int, double> scores;
     for (const auto& neighbor : findSimilarUsers(graph, query, kNeighbors)) {
         const RatingMap& theirMovies = graph.moviesOf(neighbor.first);
-        double theirMean = userMean(theirMovies);
+        double theirMean = graph.userAverage(neighbor.first);
         for (const auto& item : theirMovies) {
             if (!seen(item.first) && item.second > theirMean) scores[item.first] += neighbor.second;
         }
@@ -236,29 +257,35 @@ Ranking recommendRP3beta(const BipartiteGraph& graph, const Query& query, std::s
     SeenMovies seen(graph, query);
 
     double mySum = sumOf(query.profile);
-    std::unordered_map<int, double> userWeight;
+    std::vector<double> userWeight(static_cast<std::size_t>(graph.maxUserId()) + 1, 0.0);
+    std::vector<int> walkers;
     for (const auto& item : query.profile) {
         if (!graph.hasMovie(item.first)) continue;
-        const RatingMap& raters = graph.usersOf(item.first);
-        double movieSum = sumOf(raters);
-        for (const auto& rater : raters) {
-            if (rater.first != query.selfId) userWeight[rater.first] += (item.second / mySum) * (rater.second / movieSum);
+        double movieSum = graph.movieTotal(item.first);
+        for (const auto& rater : graph.usersOf(item.first)) {
+            if (rater.first == query.selfId) continue;
+            double& weight = userWeight[static_cast<std::size_t>(rater.first)];
+            if (weight == 0.0) walkers.push_back(rater.first);
+            weight += (item.second / mySum) * (rater.second / movieSum);
         }
     }
 
-    std::unordered_map<int, double> scores;
-    for (const auto& user : userWeight) {
-        const RatingMap& theirMovies = graph.moviesOf(user.first);
-        double theirSum = sumOf(theirMovies);
-        for (const auto& item : theirMovies) {
-            if (!seen(item.first)) scores[item.first] += user.second * item.second / theirSum;
+    std::vector<double> scores(static_cast<std::size_t>(graph.maxMovieId()) + 1, 0.0);
+    std::vector<int> reached;
+    for (int user : walkers) {
+        double step = userWeight[static_cast<std::size_t>(user)] / graph.userTotal(user);
+        for (const auto& item : graph.moviesOf(user)) {
+            double& score = scores[static_cast<std::size_t>(item.first)];
+            if (score == 0.0) reached.push_back(item.first);
+            score += step * item.second;
         }
     }
 
     std::vector<Candidate> candidates;
-    for (const auto& item : scores) {
-        double degree = popularity(graph, item.first);
-        candidates.push_back({item.first, item.second / std::pow(degree, beta), degree});
+    for (int movie : reached) {
+        if (seen(movie)) continue;
+        double degree = popularity(graph, movie);
+        candidates.push_back({movie, scores[static_cast<std::size_t>(movie)] / std::pow(degree, beta), degree});
     }
     return topN(candidates, n);
 }

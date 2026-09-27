@@ -9,3 +9,5 @@ build/
 
 ratings.csv
 data/
+features
+results/

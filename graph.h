@@ -28,13 +28,29 @@ class BipartiteGraph {
 private:
     std::unordered_map<int, RatingMap> userEdges;
     std::unordered_map<int, RatingMap> movieEdges;
+    std::unordered_map<int, double> userTotals;
+    std::unordered_map<int, double> movieTotals;
     std::size_t edgeCount = 0;
+    int maxUser = 0;
+    int maxMovie = 0;
 
 public:
     void addEdge(int userId, int movieId, double rating) {
-        bool isNew = userEdges[userId].insert_or_assign(movieId, rating).second;
+        RatingMap& mine = userEdges[userId];
+        auto found = mine.find(movieId);
+        if (found != mine.end()) {
+            userTotals[userId] -= found->second;
+            movieTotals[movieId] -= found->second;
+            found->second = rating;
+        } else {
+            mine.emplace(movieId, rating);
+            edgeCount++;
+        }
         movieEdges[movieId][userId] = rating;
-        if (isNew) edgeCount++;
+        userTotals[userId] += rating;
+        movieTotals[movieId] += rating;
+        if (userId > maxUser) maxUser = userId;
+        if (movieId > maxMovie) maxMovie = movieId;
     }
 
     bool hasUser(int userId) const { return userEdges.count(userId) > 0; }
@@ -42,6 +58,15 @@ public:
 
     const RatingMap& moviesOf(int userId) const { return userEdges.at(userId); }
     const RatingMap& usersOf(int movieId) const { return movieEdges.at(movieId); }
+
+    double userTotal(int userId) const { return userTotals.at(userId); }
+    double movieTotal(int movieId) const { return movieTotals.at(movieId); }
+    double userAverage(int userId) const {
+        return userTotals.at(userId) / static_cast<double>(userEdges.at(userId).size());
+    }
+
+    int maxUserId() const { return maxUser; }
+    int maxMovieId() const { return maxMovie; }
 
     const std::unordered_map<int, RatingMap>& users() const { return userEdges; }
     const std::unordered_map<int, RatingMap>& movies() const { return movieEdges; }

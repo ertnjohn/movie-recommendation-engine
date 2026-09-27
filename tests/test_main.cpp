@@ -3,10 +3,12 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "../dataset.h"
 #include "../graph.h"
 
 namespace {
@@ -240,6 +242,102 @@ void testProfileQueries(const BipartiteGraph& graph) {
     CHECK(recommendRP3beta(graph, empty, 3).empty());
 }
 
+void testParseDate() {
+    long long seconds = 0;
+    CHECK(parseDate("1970-01-01", seconds) && seconds == 0);
+    CHECK(parseDate("1970-01-02", seconds) && seconds == 86400);
+    CHECK(parseDate("2018-01-01", seconds) && seconds == 1514764800LL);
+    CHECK(parseDate("2020-02-29", seconds) && seconds == 1582934400LL);
+    CHECK(!parseDate("2018-1-01", seconds));
+    CHECK(!parseDate("2018-13-01", seconds));
+    CHECK(!parseDate("20180101xx", seconds));
+}
+
+void testTimeSplit() {
+    std::vector<RatingRow> rows;
+    CHECK(loadRatingRows("ratings_sample.csv", rows).ok);
+    std::vector<long long> times;
+    for (const RatingRow& row : rows) times.push_back(row.time);
+    std::sort(times.begin(), times.end());
+    long long infoEnd = times[times.size() / 2];
+    long long labelEnd = infoEnd + 730LL * 86400;
+
+    std::map<std::pair<int, int>, long long> firstTime;
+    for (const RatingRow& row : rows) {
+        auto key = std::make_pair(row.user, row.movie);
+        auto found = firstTime.find(key);
+        if (found == firstTime.end() || row.time < found->second) firstTime[key] = row.time;
+    }
+
+    TimeSplit split = makeTimeSplit(rows, infoEnd, labelEnd);
+
+    bool historyBeforeCutoff = true;
+    for (const RatingRow& row : split.history) {
+        if (row.time >= infoEnd) historyBeforeCutoff = false;
+    }
+    CHECK(historyBeforeCutoff);
+    CHECK(!split.history.empty());
+
+    bool graphBeforeCutoff = true;
+    std::size_t pairsBefore = 0;
+    for (const auto& item : firstTime) {
+        if (item.second < infoEnd) pairsBefore++;
+    }
+    for (const auto& user : split.graph.users()) {
+        for (const auto& movie : user.second) {
+            if (firstTime.at({user.first, movie.first}) >= infoEnd) graphBeforeCutoff = false;
+        }
+    }
+    CHECK(graphBeforeCutoff);
+    CHECK(split.graph.edges() == pairsBefore);
+
+    std::set<std::pair<int, int>> likedInWindow;
+    for (const RatingRow& row : rows) {
+        if (row.time >= infoEnd && row.time < labelEnd && row.rating >= 4.0f) likedInWindow.insert({row.user, row.movie});
+    }
+    bool targetsValid = true;
+    std::size_t targetCount = 0;
+    for (const auto& item : split.targets) {
+        for (int movie : item.second) {
+            targetCount++;
+            if (!likedInWindow.count({item.first, movie})) targetsValid = false;
+            if (!split.graph.hasMovie(movie)) targetsValid = false;
+            if (split.graph.hasUser(item.first) && split.graph.moviesOf(item.first).count(movie)) targetsValid = false;
+        }
+    }
+    CHECK(targetsValid);
+    CHECK(targetCount > 0);
+
+    bool statsMatch = true;
+    for (const auto& item : split.graph.movies()) {
+        const MovieStats& stats = split.movieStats.at(item.first);
+        if (stats.count != static_cast<int>(item.second.size()) || stats.recent > stats.count) statsMatch = false;
+    }
+    CHECK(statsMatch);
+
+    int user = split.history.front().user;
+    std::size_t size = historySize(split, user);
+    CHECK(size > 0);
+    Query recent = lastRatings(split, user, 3);
+    CHECK(recent.selfId == user);
+    CHECK(recent.profile.size() <= 3);
+    CHECK(!recent.profile.empty());
+    auto range = split.historyRange.at(user);
+    CHECK(recent.profile.count(split.history[range.second - 1].movie) == 1);
+    std::set<int> lastMovies;
+    for (std::size_t i = range.second - std::min<std::size_t>(3, size); i < range.second; ++i) {
+        lastMovies.insert(split.history[i].movie);
+    }
+    CHECK(recent.profile.size() == lastMovies.size());
+    bool onlyRecent = true;
+    for (const auto& item : recent.profile) {
+        if (!lastMovies.count(item.first)) onlyRecent = false;
+    }
+    CHECK(onlyRecent);
+    CHECK(lastRatings(split, user, 1000).profile.size() == split.graph.moviesOf(user).size());
+    CHECK(lastRatings(split, -5, 3).profile.empty());
+}
+
 }
 
 int main() {
@@ -254,6 +352,8 @@ int main() {
     testRecommenders(graph);
     testSelfIsIgnored(graph);
     testProfileQueries(graph);
+    testParseDate();
+    testTimeSplit();
 
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     return failures == 0 ? 0 : 1;
