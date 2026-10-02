@@ -11,3 +11,6 @@ ratings.csv
 data/
 features
 results/
+.venv/
+models/
+__pycache__/
